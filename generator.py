@@ -1,51 +1,76 @@
 """
 generator.py
 ------------
-Generate answers from retrieved chunks using OpenAI GPT or Hugging Face model.
+Answer a question from retrieved PDF passages.
+
+* With an OPENAI_API_KEY: the passages are sent to an OpenAI chat model with
+  instructions to answer only from them and cite [source p.N].
+* Without a key: falls back to an extractive answer — the best-matching passages
+  themselves, with citations — so the project still runs fully offline.
 
 Usage:
-    from generator import Generator
-    g = Generator()
-    answer = g.generate(query="Your question", contexts=[list of retrieved chunks])
+    python generator.py "What problem does the paper solve?"
 """
 
+from __future__ import annotations
+
 import os
+
+import config
 from retriever import Retriever
 
-try:
-    import openai
-except ImportError:
-    openai = None
+SYSTEM_PROMPT = (
+    "You answer questions using only the numbered context passages provided. "
+    "Cite every claim with the passage label in square brackets, e.g. [paper.pdf p.3]. "
+    "If the passages do not contain the answer, say you don't know instead of guessing."
+)
 
-MODEL = "gpt-3.5-turbo"  # OpenAI model, requires API key in .env
+
+def format_context(hits: list[dict]) -> str:
+    return "\n\n".join(f"[{h['source']} p.{h['page']}]\n{h['text']}" for h in hits)
+
 
 class Generator:
-    def __init__(self, retriever=None):
+    def __init__(self, retriever: Retriever | None = None, client=None):
         self.retriever = retriever or Retriever()
-        if openai:
-            key = os.getenv("OPENAI_API_KEY")
-            if key:
-                openai.api_key = key
+        self.client = client
+        if self.client is None and os.getenv("OPENAI_API_KEY"):
+            from openai import OpenAI
 
-    def generate(self, query, top_k=3):
-        # Retrieve relevant chunks
-        chunks = self.retriever.query(query, top_k=top_k)
-        context_text = "\n\n".join([c["text"] for c in chunks])
-        prompt = f"Answer the question based on the context below:\n\n{context_text}\n\nQuestion: {query}\nAnswer:"
+            self.client = OpenAI()
 
-        # Use OpenAI if API key exists
-        if openai and openai.api_key:
-            response = openai.ChatCompletion.create(
-                model=MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0
+    def generate(self, question: str, top_k: int = 3) -> dict:
+        hits = self.retriever.query(question, top_k=top_k)
+        sources = [{"source": h["source"], "page": h["page"], "score": h["score"]} for h in hits]
+
+        if not hits:
+            return {"answer": "No relevant passages were found in the indexed PDFs.", "sources": [], "mode": "none"}
+
+        if self.client is None:
+            best = hits[0]
+            answer = (
+                "(Extractive mode — set OPENAI_API_KEY for generated answers.)\n"
+                f"Most relevant passage [{best['source']} p.{best['page']}]:\n{best['text'][:800]}"
             )
-            return response.choices[0].message.content.strip()
-        else:
-            # Fallback: return concatenated top chunks
-            return context_text[:500] + "..."  # simple fallback
+            return {"answer": answer, "sources": sources, "mode": "extractive"}
 
-# Quick test
+        response = self.client.chat.completions.create(
+            model=config.OPENAI_MODEL,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"Context:\n{format_context(hits)}\n\nQuestion: {question}"},
+            ],
+        )
+        return {"answer": response.choices[0].message.content.strip(), "sources": sources, "mode": "generative"}
+
+
 if __name__ == "__main__":
-    g = Generator()
-    print(g.generate("What is in the PDF?", top_k=2))
+    import sys
+
+    q = " ".join(sys.argv[1:]) or "What is this document about?"
+    result = Generator().generate(q)
+    print(result["answer"])
+    print("\nSources:")
+    for s in result["sources"]:
+        print(f"  - {s['source']} p.{s['page']} (similarity {s['score']:.2f})")

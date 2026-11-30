@@ -1,44 +1,61 @@
 """
 retriever.py
 ------------
-Load FAISS index and metadata, retrieve top-k most relevant chunks for a query.
+Load the FAISS index built by ingest.py and return the chunks most similar to a question.
 
 Usage:
     from retriever import Retriever
-    r = Retriever()
-    results = r.query("Your question here", top_k=3)
+    hits = Retriever().query("What is the main finding?", top_k=3)
+    # -> [{"source": "paper.pdf", "page": 4, "text": "...", "score": 0.71}, ...]
 """
 
-import pickle
+from __future__ import annotations
+
+import json
+import os
+
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
-INDEX_FILE = "faiss.index"
-META_FILE = "meta.pkl"
-MODEL_NAME = "all-MiniLM-L6-v2"
+import config
+
+
+class IndexNotBuiltError(FileNotFoundError):
+    """Raised when the index files are missing."""
+
 
 class Retriever:
-    def __init__(self, index_file=INDEX_FILE, meta_file=META_FILE, model_name=MODEL_NAME):
-        print("Loading FAISS index...")
-        self.index = faiss.read_index(index_file)
-        print("Loading metadata...")
-        with open(meta_file, "rb") as f:
-            self.metadata = pickle.load(f)
-        self.model = SentenceTransformer(model_name)
+    def __init__(self, index_dir: str = config.INDEX_DIR, embedder=None):
+        index_path = os.path.join(index_dir, "faiss.index")
+        meta_path = os.path.join(index_dir, "chunks.json")
+        if not (os.path.exists(index_path) and os.path.exists(meta_path)):
+            raise IndexNotBuiltError(f"No index found in {index_dir}/. Run `python ingest.py` first.")
 
-    def query(self, text, top_k=3):
-        """Return top_k most relevant chunks for the query text."""
-        query_emb = self.model.encode(text).astype("float32").reshape(1, -1)
-        D, I = self.index.search(query_emb, top_k)
-        results = []
-        for idx in I[0]:
-            results.append(self.metadata[idx])
-        return results
+        self.index = faiss.read_index(index_path)
+        with open(meta_path, encoding="utf-8") as f:
+            self.chunks = json.load(f)
 
-# Quick test
+        if embedder is None:
+            from ingest import load_embedder
+
+            embedder = load_embedder()
+        self.embedder = embedder
+
+    def query(self, text: str, top_k: int = 3, min_score: float = 0.0) -> list[dict]:
+        """Return up to top_k chunks ranked by cosine similarity to `text`."""
+        vector = np.asarray(self.embedder.encode([text], normalize_embeddings=True), dtype="float32")
+        scores, ids = self.index.search(vector, min(top_k, self.index.ntotal))
+        hits = []
+        for score, idx in zip(scores[0], ids[0]):
+            if idx == -1 or score < min_score:  # FAISS pads with -1 when there are fewer results
+                continue
+            hits.append({**self.chunks[idx], "score": round(float(score), 4)})
+        return hits
+
+
 if __name__ == "__main__":
-    retriever = Retriever()
-    res = retriever.query("test query")
-    for r in res:
-        print(r)
+    import sys
+
+    question = " ".join(sys.argv[1:]) or "What is this document about?"
+    for hit in Retriever().query(question):
+        print(f"[{hit['score']:.2f}] {hit['source']} p.{hit['page']}: {hit['text'][:150]}...")
